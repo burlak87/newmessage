@@ -1,0 +1,376 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	authRest "krampus/internal/auth/adapters"
+	authService "krampus/internal/auth/service"
+	authStorage "krampus/internal/auth/storage"
+
+	auditSvc "krampus/internal/audit/service"
+
+	chatAdapters "krampus/internal/chat/adapters"
+	chatService "krampus/internal/chat/service"
+	chatStorage "krampus/internal/chat/storage"
+
+	eventsSvc "krampus/internal/events/service"
+
+	identityService "krampus/internal/identity/service"
+
+	messageAdapters "krampus/internal/message/adapters"
+	messageService "krampus/internal/message/service"
+	messageStorage "krampus/internal/message/storage"
+
+	moderationService "krampus/internal/moderation/service"
+	notifProviders "krampus/internal/notifications/providers"
+	notifService "krampus/internal/notifications/service"
+	"krampus/internal/permissions"
+	pollsService "krampus/internal/polls/service"
+	pollsWorkers "krampus/internal/polls/workers"
+	reactionsService "krampus/internal/reactions/service"
+	retentionWorkers "krampus/internal/retention/workers"
+	searchSvc "krampus/internal/search/service"
+	stickersService "krampus/internal/stickers/service"
+	syncSvc "krampus/internal/sync/service"
+
+	supervisor "krampus/internal/platform/supervisor"
+
+	sqlc "krampus/internal/sqlc"
+
+	userRest "krampus/internal/user/adapters"
+	userService "krampus/internal/user/service"
+	userStorage "krampus/internal/user/storage"
+
+	"krampus/pkg/apperror"
+	"krampus/pkg/client-database/postgresql"
+	redisClient "krampus/pkg/client-database/redis"
+	"krampus/pkg/config"
+	"krampus/pkg/logging"
+	"krampus/pkg/messaging/kafka"
+)
+
+func main() {
+	logging.Init()
+
+	logger := logging.GetLogger()
+	logger.Infoln("Starting Krampus")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Fatalf("config load failed: %v", err)
+	}
+
+	overrideConfigFromEnv(cfg)
+
+	gin.SetMode(ginModeFor(cfg.Env))
+
+	pool, err := postgresql.NewClient(ctx, 15, *cfg)
+	if err != nil {
+		logger.Fatalf("postgres init failed: %v", err)
+	}
+	defer pool.Close()
+
+	queries := sqlc.New(pool)
+
+	redisWrapper, err := redisClient.New(redisClient.Config{
+		Addr:     cfg.Redis.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
+		PoolSize: 10,
+	})
+	if err != nil {
+		logger.Fatalf("redis init failed: %v", err)
+	}
+
+	sqlDB, err := sql.Open("pgx", cfg.PostgresDSN)
+	if err != nil {
+		logger.Fatalf("sql.DB open failed: %v", err)
+	}
+
+	kafkaCfg := config.KafkaConfig{
+		Brokers: cfg.Kafka.Brokers,
+		Topics:  cfg.Kafka.Topics,
+	}
+
+	producer := messageStorage.NewMessageDistributor(kafkaCfg, *logger)
+
+	kafkaConsumer, err := kafka.NewConsumer(kafkaCfg, *logger)
+	if err != nil {
+		logger.Fatalf("kafka consumer init failed: %v", err)
+	}
+
+	jwtSecret := getJWTSecret()
+
+	loginAttemptStorage := userStorage.NewLoginAttemptStorage(queries)
+	userPG := userStorage.NewUserStorage(queries)
+	sessionRedis := userStorage.NewRedisSessionStorage(redisWrapper.RDB())
+	refreshStorage := userStorage.NewRefreshTokenStorage(queries)
+
+	twoFAStorage := authStorage.NewStorage(queries)
+
+	refreshSvc := userService.NewRefreshToken(refreshStorage, jwtSecret)
+
+	userSvc := userService.NewUser(userPG, loginAttemptStorage, refreshSvc, sessionRedis, jwtSecret)
+
+	twoFASvc := authService.NewTwoFA(twoFAStorage, refreshSvc, sessionRedis, jwtSecret)
+
+	userHandler := userRest.NewUserHandler(userSvc, logger)
+	refreshHandler := userRest.NewRefreshTokenHandler(refreshSvc, logger)
+	twoFAHandler := authRest.NewTwoFAHandler(twoFASvc, logger)
+
+	userClientRedis := chatStorage.NewUserClientCache(redisWrapper)
+	userClientStorage := chatStorage.NewUserClientPGStorage(queries)
+
+	roomRedis := chatStorage.NewRoomCache(redisWrapper)
+	roomStorage := chatStorage.NewRoomPGStorage(queries)
+
+	userClientSvc := chatService.NewUserClientService(userClientStorage, userClientRedis)
+
+	roomSvc := chatService.NewRoomService(roomStorage, roomRedis, userClientSvc)
+
+	fileStorage := messageStorage.NewFileStorage(cfg.File.BasePath, cfg.File.SegmentSize, roomSvc)
+
+	messagePG := messageStorage.NewMessagePGStorage(pool, queries)
+
+	outboxRepo := messageStorage.NewOutboxRepositoryPsql(pool)
+	idempotencyRepo := messageStorage.NewIdempotencyRepositoryPsql(pool)
+	retryRepo := messageStorage.NewPSQLRetryRepository(queries)
+	dlqRepo := messageStorage.NewPSQLDLQRepository(queries)
+	deliveryRepo := messageStorage.NewPSQLDeliveryStatusRepository(queries)
+	replayRepo := messageStorage.NewPSQLReplayRepository(queries)
+
+	messageSvc := messageService.NewMessageService(messagePG, producer, roomSvc, userClientSvc, outboxRepo, idempotencyRepo)
+
+	messageSvc.SetFileStore(fileStorage)
+
+	jwtSvc := identityService.NewJWTService(jwtSecret)
+
+	wsAuthSvc := identityService.NewWSAuthService(jwtSvc, sessionRedis, roomSvc)
+
+	eventsEnabled := os.Getenv("EVENTS_ENABLED") == "true"
+
+	eventBus := eventsSvc.NewBus()
+	checkpointRepo := eventsSvc.NewCheckpointRepository(sqlDB)
+	ownership := eventsSvc.NewOwnership(sqlDB)
+	eventCoordinator := eventsSvc.NewCoordinator(ownership, cfg.NodeID, 4)
+
+	if eventsEnabled {
+		go supervisor.RunWorker(ctx, "event-coordinator", eventCoordinator.Start)
+	} else {
+		logger.Infoln("event-coordinator disabled (set EVENTS_ENABLED=true to enable)")
+	}
+
+	auditConsumer := auditSvc.NewConsumer(sqlDB)
+	eventBus.Subscribe("message_created", auditConsumer)
+	eventBus.Subscribe("moderation_action_created", auditConsumer)
+	eventBus.Subscribe("poll_vote_cast", auditConsumer)
+	eventBus.Subscribe("reaction_added", auditConsumer)
+
+	auditProjector := eventsSvc.NewProjector([]eventsSvc.Projection{auditConsumer})
+	auditEventConsumer := eventsSvc.NewConsumer(sqlDB, auditProjector, checkpointRepo, "audit", 100)
+	if eventsEnabled {
+		go supervisor.RunWorker(ctx, "audit-consumer", auditEventConsumer.Start)
+	}
+
+	searchIndexer := searchSvc.NewIndexer(sqlDB)
+	searchConsumer := searchSvc.NewConsumer(searchIndexer)
+
+	eventBus.Subscribe("message_created", searchConsumer)
+
+	searchProjector := eventsSvc.NewProjector([]eventsSvc.Projection{searchConsumer})
+	searchEventConsumer := eventsSvc.NewConsumer(sqlDB, searchProjector, checkpointRepo, "search", 100)
+	if eventsEnabled {
+		go supervisor.RunWorker(ctx, "search-consumer", searchEventConsumer.Start)
+	}
+
+	moderationTools := moderationService.NewTools(sqlDB)
+	moderationProjection := &moderationService.Projection{}
+
+	eventBus.Subscribe("moderation_action_created", moderationProjection)
+
+	permissionsRepo := permissions.NewPostgresRepository(sqlDB)
+	permissionsSvc := permissions.NewService(permissionsRepo)
+
+	pollsSvc := pollsService.NewService(sqlDB)
+	pollProjection := pollsService.NewProjection(sqlDB)
+	pollClosingWorker := pollsWorkers.NewClosingWorker(sqlDB)
+
+	go supervisor.RunWorker(ctx, "poll-closing-worker", pollClosingWorker.Start)
+
+	reactionService := reactionsService.NewService(sqlDB)
+	stickerService := stickersService.NewService(sqlDB)
+
+	retentionWorker := retentionWorkers.NewWorker(sqlDB)
+
+	go supervisor.RunWorker(ctx, "retention-worker", retentionWorker.Start)
+
+	go supervisor.RunWorker(ctx, "retention-policy-executor", func(workerCtx context.Context) {
+		ticker := time.NewTicker(12 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case <-ticker.C:
+				// тут доработать
+			}
+		}
+	})
+
+	syncService := syncSvc.NewService(sqlDB)
+
+	fcmProvider := notifProviders.NewFCMProvider()
+	notificationSvc := notifService.New(fcmProvider)
+	_ = notificationSvc
+
+	chatRouter := chatAdapters.NewRouter(
+		sessionRedis,
+		roomSvc,
+		userClientSvc,
+		messageSvc,
+		cfg,
+		pollsSvc,
+		pollProjection,
+		reactionService,
+		stickerService,
+		searchIndexer,
+		syncService,
+		moderationTools,
+		permissionsSvc,
+	)
+
+	wsServer := messageAdapters.NewWebSocketServer(
+		messageSvc,
+		cfg,
+		kafkaConsumer,
+		wsAuthSvc,
+		retryRepo,
+		dlqRepo,
+		deliveryRepo,
+		replayRepo,
+	)
+
+	sseServer := messageAdapters.NewSSEServer(
+		wsAuthSvc,
+		wsServer.Manager(),
+		replayRepo,
+	)
+
+	engine := gin.New()
+
+	engine.Use(
+		gin.Recovery(),
+		apperror.CORSMiddleware(),
+		apperror.ErrorMiddleware(),
+	)
+
+	engine.GET("/health", healthHandler)
+
+	api := engine.Group("/api/v1")
+	{
+		authGroup := api.Group("/auth")
+		{
+			userHandler.RegisterRoutes(authGroup)
+			refreshHandler.RegisterRoutes(authGroup)
+			twoFAHandler.RegisterRoutes(authGroup)
+		}
+
+		chatGroup := api.Group("/chat")
+		chatGroup.Use(
+			apperror.AuthMiddleware(*sessionRedis, jwtSecret),
+		)
+		{
+			chatRouter.RegisterRoutes(chatGroup)
+		}
+	}
+
+	engine.GET("/ws", func(c *gin.Context) {
+		wsServer.HandleWebSocket(c.Writer, c.Request)
+	})
+
+	engine.GET("/sse", func(c *gin.Context) {
+		sseServer.HandleSSE(c.Writer, c.Request)
+	})
+
+	addr := ":" + strings.TrimPrefix(cfg.HTTPPort, ":")
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           engine,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		logger.Infof("HTTP server started on %s", addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Fatalf("server failed: %v", err)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	logger.Warnln("shutdown signal received")
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer shutdownCancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Errorf("shutdown failed: %v", err)
+	}
+
+	logger.Infoln("server stopped")
+}
+
+func healthHandler(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"status":    "ok",
+		"timestamp": time.Now().UTC(),
+	})
+}
+
+func overrideConfigFromEnv(cfg *config.Config) {
+	if env := os.Getenv("APP_ENV"); env != "" {
+		cfg.Env = env
+	}
+
+	if dsn := os.Getenv("POSTGRES_DSN"); dsn != "" {
+		cfg.PostgresDSN = dsn
+	}
+}
+
+func ginModeFor(env string) string {
+	switch env {
+	case "production", "prod", "release":
+		return gin.ReleaseMode
+	case "test", "testing":
+		return gin.TestMode
+	default:
+		return gin.DebugMode
+	}
+}
+
+func getJWTSecret() string {
+	if secret := os.Getenv("JWT_SECRET"); secret != "" {
+		return secret
+	}
+
+	return "my-super-secret-key-change-in-prod"
+}
